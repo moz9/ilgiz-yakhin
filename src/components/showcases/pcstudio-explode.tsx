@@ -15,9 +15,11 @@ const PARTS = [
   { key: "ram", angle: 28, reach: 0.34, name: "Память", model: "Kingston Fury Beast DDR5-6000, 2 × 16 ГБ", check: "DDR5 — тип совпадает с платой", ok: true },
   { key: "cpu", angle: 128, reach: 0.3, name: "Процессор", model: "AMD Ryzen 7 7800X3D", check: "Сокет AM5 — совпадает с платой", ok: true },
   { key: "ssd", angle: 2, reach: 0.38, name: "SSD", model: "Samsung 990 Pro 2 ТБ", check: "M.2 NVMe — слот на плате есть", ok: true },
-  { key: "mb", angle: 175, reach: 0.36, name: "Материнская плата", model: "MSI MAG B650 Tomahawk WiFi", check: "ATX — форм-фактор корпуса подходит", ok: true },
-  { key: "psu", angle: -125, reach: 0.32, name: "Блок питания", model: "Corsair RM850e", check: "Разъёмы питания видеокарты — нет данных", ok: false },
+  { key: "mb", angle: 158, reach: 0.36, name: "Материнская плата", model: "MSI MAG B650 Tomahawk WiFi", check: "ATX — форм-фактор корпуса подходит", ok: true },
+  { key: "psu", angle: -150, reach: 0.22, name: "Блок питания", model: "Corsair RM850e", check: "Разъёмы питания видеокарты — нет данных", ok: false },
 ] as const;
+/** How far a part also comes towards the viewer; the power supply lands on the free desk in front of the case. */
+const TOWARD = { psu: 0.38, mb: 0.2 } as const;
 /** The case itself: not a compatibility check, but it gets a card too, and says why its walls turn clear. */
 const CASE = { key: "case", name: "Корпус", model: "Fractal North", check: "Стенки показаны прозрачными, чтобы было видно сборку", ok: true } as const;
 const CHAPTERS = ["Рабочее место", "Компьютер", "Детали"] as const;
@@ -76,6 +78,115 @@ export default function PcstudioExplode({ mode }: ShowcaseProps) {
 
     type Part = { key: string; node: THREE.Object3D; home: THREE.Vector3; angle: number; reach: number; lag: number; half: number };
     let parts: Part[] = [];
+    // Where each part ends up. Each part keeps its direction from PARTS but flies only as far as
+    // it takes to clear, as seen in the final close-up, the case and the parts already placed
+    // (and to not touch them in 3D), never going below the desk top. Solved once per screen shape
+    // on the real scene, posed as the finished close-up, so the result matches what is drawn.
+    // Offsets are world vectors for the starting turn of the desk.
+    const layouts = new Map<string, Map<string, THREE.Vector3>>();
+    const layoutFor = (portrait: boolean) => {
+      const cacheKey = `${portrait}:${camera.aspect.toFixed(2)}`;
+      const ready = layouts.get(cacheKey);
+      if (ready || !caseObj) return ready ?? new Map<string, THREE.Vector3>();
+      const saved = { rot: turntable.rotation.y, pos: turntable.position.clone(), content: content.position.clone(), nodes: parts.map((p) => p.node.position.clone()) };
+      turntable.rotation.y = START_YAW;
+      turntable.position.set(focus.x, 0, focus.z);
+      content.position.copy(turntable.position).negate();
+      parts.forEach((p) => p.node.position.copy(p.home));
+      turntable.updateMatrixWorld(true);
+      const shot = camera.clone();
+      shot.position.copy(focus).add(new THREE.Vector3(portrait ? 1.9 : 1.35, 0.4, portrait ? 2.4 : 1.6));
+      shot.lookAt(focus);
+      shot.updateMatrixWorld(true);
+      shot.updateProjectionMatrix();
+      const screenRect = (box: THREE.Box3) => {
+        const rect = new THREE.Box2();
+        for (let c = 0; c < 8; c++) {
+          const v = new THREE.Vector3(c & 1 ? box.max.x : box.min.x, c & 2 ? box.max.y : box.min.y, c & 4 ? box.max.z : box.min.z).project(shot);
+          rect.expandByPoint(new THREE.Vector2(v.x, v.y));
+        }
+        return rect;
+      };
+      const Yaxis = new THREE.Vector3(0, 1, 0);
+      const view = new THREE.Vector3(portrait ? 1.9 : 1.35, 0.4, portrait ? 2.4 : 1.6).negate().normalize();
+      const r = new THREE.Vector3().crossVectors(view, Yaxis).normalize();
+      const u = new THREE.Vector3().crossVectors(r, view).normalize();
+      const t = view.clone().negate();
+      const wideK = portrait ? 0.62 : 1, tallK = portrait ? 1.25 : 0.85, margin = 0.018, pad = 0.025;
+      // A part's card sits beside it, on the side it flew to (see the labels below): its screen
+      // footprint counts as part of the part. Sizes in CSS px of the stage, turned into NDC.
+      const stageW = Math.max(1, host.clientWidth), stageH = Math.max(1, host.clientHeight);
+      const withCard = (rect: THREE.Box2, homeX: number) => {
+        const cx = (rect.min.x + rect.max.x) / 2, cy = (rect.min.y + rect.max.y) / 2;
+        const gap = 46 / stageW * 2, w = 250 / stageW * 2, h = 96 / stageH * 2;
+        const left = cx < homeX - 0.02;
+        const card = new THREE.Box2(new THREE.Vector2(left ? cx - gap - w : cx + gap, cy - h / 2), new THREE.Vector2(left ? cx - gap : cx + gap + w, cy + h / 2));
+        return rect.clone().union(card);
+      };
+      const caseBox = new THREE.Box3().setFromObject(caseObj);
+      const placed = [caseBox.clone().expandByScalar(margin)];
+      const placedRects = [screenRect(caseBox).expandByScalar(pad)];
+      // Things standing on the desk top (monitor, keyboard, mouse) are kept clear as well; the desk
+      // itself and anything reaching below its top are not obstacles.
+      const deskRoot = computer?.parent;
+      deskRoot?.children.forEach((child) => {
+        if (child === computer) return;
+        const box = new THREE.Box3().setFromObject(child);
+        if (box.isEmpty() || box.min.y < floorY - 0.03 || box.max.y > floorY + 0.8) return;
+        placed.push(box.clone().expandByScalar(margin));
+        placedRects.push(screenRect(box).expandByScalar(pad * 0.5));
+      });
+      const out = new Map<string, THREE.Vector3>();
+      for (const part of parts) {
+        const parent = part.node.parent!;
+        const homeWorld = parent.localToWorld(part.home.clone());
+        const homeX = homeWorld.clone().project(shot).x;
+        // The second memory stick sits right behind the first: it only has to clear it in 3D.
+        const own = part.key === "ram2";
+        let off = new THREE.Vector3(), box = new THREE.Box3(), rect = new THREE.Box2();
+        const place = () => { part.node.position.copy(parent.worldToLocal(homeWorld.clone().add(off))); part.node.updateMatrixWorld(true); box = new THREE.Box3().setFromObject(part.node); };
+        // Score of a spot: how much it overlaps on screen and whether it touches anything in 3D.
+        // The part must also stay inside the frame. The first spot with nothing in the way wins;
+        // when there is none, the least crowded one inside the frame.
+        const area = (q: THREE.Box2) => Math.max(0, q.max.x - q.min.x) * Math.max(0, q.max.y - q.min.y);
+        // Inside the frame and clear of the header (title, chapter tabs) and the score line.
+        const frame = new THREE.Box2(new THREE.Vector2(-0.96, -0.84), new THREE.Vector2(0.96, 0.74));
+        let best: { score: number; off: THREE.Vector3; box: THREE.Box3; rect: THREE.Box2 } | null = null;
+        const forward = TOWARD[part.key as keyof typeof TOWARD] ?? 0.12;
+        // If the part's own direction has no room inside the frame, neighbouring directions are tried.
+        for (const turn of [0, 20, -20, 40, -40, 60, -60]) {
+          const a = part.angle + turn * Math.PI / 180;
+          const dir = r.clone().multiplyScalar(Math.cos(a) * wideK).addScaledVector(u, Math.sin(a) * tallK);
+          let inFrame = false;
+          for (let reach = part.reach; reach < part.reach + 1.2; reach += 0.012) {
+            off = dir.clone().multiplyScalar(reach).addScaledVector(t, forward);
+            place();
+            if (box.min.y < floorY + 0.006) { off.y += floorY + 0.006 - box.min.y; place(); }
+            rect = own ? screenRect(box) : withCard(screenRect(box), homeX);
+            if (!frame.containsBox(rect)) { if (inFrame) break; continue; }
+            inFrame = true;
+            const hits3d = placed.some((b) => b.intersectsBox(box)) ? 1 : 0;
+            const overlap = own ? 0 : placedRects.reduce((s, q) => s + area(q.clone().intersect(rect)), 0);
+            // A turned direction costs a little, so the part's own one wins when both are clear.
+            const score = hits3d * 10 + overlap + Math.abs(turn) * 1e-4;
+            if (!best || score < best.score - 1e-6) best = { score, off: off.clone(), box: box.clone(), rect: rect.clone() };
+            if (hits3d === 0 && overlap === 0) break;
+          }
+          if (best && best.score < 0.01) break;
+        }
+        if (best) ({ off, box, rect } = best);
+        placed.push(box.clone().expandByScalar(margin));
+        if (!own) placedRects.push(rect.clone().expandByScalar(pad));
+        out.set(part.key, off);
+      }
+      turntable.rotation.y = saved.rot;
+      turntable.position.copy(saved.pos);
+      content.position.copy(saved.content);
+      parts.forEach((p, i) => p.node.position.copy(saved.nodes[i]));
+      turntable.updateMatrixWorld(true);
+      layouts.set(cacheKey, out);
+      return out;
+    };
     let caseMaterials: THREE.Material[] = [];
     let computer: THREE.Object3D | null = null;
     const focus = new THREE.Vector3(0.54, 0.95, -0.07);
@@ -188,19 +299,17 @@ export default function PcstudioExplode({ mode }: ShowcaseProps) {
         const center = box.getCenter(new THREE.Vector3()).project(camera);
         labelsNow.push({ key: "case", x: (top.x * 0.5 + 0.5) * 100, y: (-top.y * 0.5 + 0.5) * 100, on: glass, side: top.x < center.x ? "left" : "right" });
       }
+      // Solved before the parts move this frame (it poses the scene briefly, then restores it).
+      const layout = layoutFor(portrait);
       parts.forEach((part, i) => {
         const index = part.key === "ram2" ? PARTS.findIndex((x) => x.key === "ram") : i;
         const k = smooth(0.42 + index * 0.075, 0.56 + index * 0.075, p);
         const parent = part.node.parent!;
         const homeWorld = parent.localToWorld(part.home.clone());
-        // A tall phone screen has less room to the sides: the fan narrows and stretches up and down.
-        const wideK = portrait ? 0.62 : 1, tallK = portrait ? 1.25 : 0.85;
-        const offset = right.clone().multiplyScalar(Math.cos(part.angle) * part.reach * wideK).addScaledVector(upward, Math.sin(part.angle) * part.reach * tallK);
-        // A little towards the viewer as well, so parts clear the glass instead of sliding through it.
-        offset.addScaledVector(toward, 0.12);
-        homeWorld.addScaledVector(offset, k);
-        // `half` is how far the part reaches below its origin; that lowest point stays on the desk.
-        homeWorld.y = Math.max(homeWorld.y, Math.min(parent.localToWorld(part.home.clone()).y, floorY + part.half + 0.01));
+        // The solved offset turns with the desk; the part travels there in a line, so it never
+        // dips below the desk top on the way either.
+        const end = layout.get(part.key);
+        if (end) homeWorld.addScaledVector(end.clone().applyAxisAngle(Y, turntable.rotation.y - START_YAW), k);
         part.node.position.copy(parent.worldToLocal(homeWorld));
         if (part.key === "ram2" || k < 0.05) return;
         new THREE.Box3().setFromObject(part.node).getCenter(tmp);
